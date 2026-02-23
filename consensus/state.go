@@ -81,7 +81,11 @@ type State struct {
 
 	// config details
 	config        *cfg.ConsensusConfig
-	privValidator types.PrivValidator // for signing votes
+	privValidator types.PrivValidator // for signing votes (primary / active proposer)
+
+	// multi-key support: all loaded private validators
+	privValidators     []types.PrivValidator
+	privValidatorPubKeys []crypto.PubKey // cached pubkeys, parallel to privValidators
 
 	// store blocks and commits
 	blockStore sm.BlockStore
@@ -269,13 +273,39 @@ func (cs *State) GetValidators() (int64, []*types.Validator) {
 // SetPrivValidator sets the private validator account for signing votes. It
 // immediately requests pubkey and caches it.
 func (cs *State) SetPrivValidator(priv types.PrivValidator) {
+	if priv == nil {
+		cs.SetPrivValidators(nil)
+		return
+	}
+	cs.SetPrivValidators([]types.PrivValidator{priv})
+}
+
+// SetPrivValidators sets multiple private validator accounts for signing.
+func (cs *State) SetPrivValidators(privs []types.PrivValidator) {
 	cs.mtx.Lock()
 	defer cs.mtx.Unlock()
 
-	cs.privValidator = priv
+	cs.privValidators = privs
+	cs.privValidatorPubKeys = make([]crypto.PubKey, 0, len(privs))
 
-	if err := cs.updatePrivValidatorPubKey(); err != nil {
-		cs.Logger.Error("failed to get private validator pubkey", "err", err)
+	for _, pv := range privs {
+		pubKey, err := pv.GetPubKey()
+		if err != nil {
+			cs.Logger.Error("failed to get private validator pubkey", "err", err)
+			cs.privValidatorPubKeys = append(cs.privValidatorPubKeys, nil)
+			continue
+		}
+		cs.privValidatorPubKeys = append(cs.privValidatorPubKeys, pubKey)
+	}
+
+	if len(privs) > 0 {
+		cs.privValidator = privs[0]
+		if len(cs.privValidatorPubKeys) > 0 {
+			cs.privValidatorPubKey = cs.privValidatorPubKeys[0]
+		}
+	} else {
+		cs.privValidator = nil
+		cs.privValidatorPubKey = nil
 	}
 }
 
@@ -1105,34 +1135,34 @@ func (cs *State) enterPropose(height int64, round int32) {
 	cs.scheduleTimeout(cs.config.Propose(round), height, round, cstypes.RoundStepPropose)
 
 	// Nothing more to do if we're not a validator
-	if cs.privValidator == nil {
+	if len(cs.privValidators) == 0 {
 		logger.Debug("node is not a validator")
 		return
 	}
 
 	logger.Debug("node is a validator")
 
-	if cs.privValidatorPubKey == nil {
-		// If this node is a validator & proposer in the current round, it will
-		// miss the opportunity to create a block.
-		logger.Error("propose step; empty priv validator public key", "err", errPubKeyIsNotSet)
-		return
+	// Check if ANY of our identities is the proposer
+	for i, pubKey := range cs.privValidatorPubKeys {
+		if pubKey == nil {
+			continue
+		}
+		address := pubKey.Address()
+		if !cs.Validators.HasAddress(address) {
+			continue
+		}
+		if cs.isProposer(address) {
+			logger.Debug("propose step; our turn to propose",
+				"proposer", address, "key_index", i)
+			cs.privValidator = cs.privValidators[i]
+			cs.privValidatorPubKey = pubKey
+			cs.decideProposal(height, round)
+			return
+		}
 	}
 
-	address := cs.privValidatorPubKey.Address()
-
-	// if not a validator, we're done
-	if !cs.Validators.HasAddress(address) {
-		logger.Debug("node is not a validator", "addr", address, "vals", cs.Validators)
-		return
-	}
-
-	if cs.isProposer(address) {
-		logger.Debug("propose step; our turn to propose", "proposer", address)
-		cs.decideProposal(height, round)
-	} else {
-		logger.Debug("propose step; not our turn to propose", "proposer", cs.Validators.GetProposer().Address)
-	}
+	logger.Debug("propose step; not our turn to propose",
+		"proposer", cs.Validators.GetProposer().Address)
 }
 
 func (cs *State) isProposer(address []byte) bool {
@@ -2255,17 +2285,28 @@ func (cs *State) signVote(
 	hash []byte,
 	header types.PartSetHeader,
 ) (*types.Vote, error) {
+	return cs.signVoteWith(cs.privValidator, cs.privValidatorPubKey, msgType, hash, header)
+}
+
+// signVoteWith signs a vote using the given private validator and public key.
+func (cs *State) signVoteWith(
+	pv types.PrivValidator,
+	pubKey crypto.PubKey,
+	msgType cmtproto.SignedMsgType,
+	hash []byte,
+	header types.PartSetHeader,
+) (*types.Vote, error) {
 	// Flush the WAL. Otherwise, we may not recompute the same vote to sign,
 	// and the privValidator will refuse to sign anything.
 	if err := cs.wal.FlushAndSync(); err != nil {
 		return nil, err
 	}
 
-	if cs.privValidatorPubKey == nil {
+	if pubKey == nil {
 		return nil, errPubKeyIsNotSet
 	}
 
-	addr := cs.privValidatorPubKey.Address()
+	addr := pubKey.Address()
 	valIdx, _ := cs.Validators.GetByAddress(addr)
 
 	vote := &types.Vote{
@@ -2279,7 +2320,7 @@ func (cs *State) signVote(
 	}
 
 	v := vote.ToProto()
-	err := cs.privValidator.SignVote(cs.state.ChainID, v)
+	err := pv.SignVote(cs.state.ChainID, v)
 	vote.Signature = v.Signature
 	vote.Timestamp = v.Timestamp
 
@@ -2307,67 +2348,122 @@ func (cs *State) voteTime() time.Time {
 	return minVoteTime
 }
 
-// sign the vote and publish on internalMsgQueue
+// sign the vote and publish on internalMsgQueue (backward-compat wrapper)
 func (cs *State) signAddVote(msgType cmtproto.SignedMsgType, hash []byte, header types.PartSetHeader) *types.Vote {
-	if cs.privValidator == nil { // the node does not have a key
-		return nil
+	votes := cs.signAddVotes(msgType, hash, header)
+	if len(votes) > 0 {
+		return votes[0]
 	}
-
-	if cs.privValidatorPubKey == nil {
-		// Vote won't be signed, but it's not critical.
-		cs.Logger.Error(fmt.Sprintf("signAddVote: %v", errPubKeyIsNotSet))
-		return nil
-	}
-
-	// If the node not in the validator set, do nothing.
-	if !cs.Validators.HasAddress(cs.privValidatorPubKey.Address()) {
-		return nil
-	}
-
-	// TODO: pass pubKey to signVote
-	vote, err := cs.signVote(msgType, hash, header)
-	if err == nil {
-		cs.sendInternalMessage(msgInfo{&VoteMessage{vote}, ""})
-		cs.Logger.Debug("signed and pushed vote", "height", cs.Height, "round", cs.Round, "vote", vote)
-		return vote
-	}
-
-	cs.Logger.Error("failed signing vote", "height", cs.Height, "round", cs.Round, "vote", vote, "err", err)
 	return nil
 }
 
-// updatePrivValidatorPubKey get's the private validator public key and
-// memoizes it. This func returns an error if the private validator is not
-// responding or responds with an error.
-func (cs *State) updatePrivValidatorPubKey() error {
-	if cs.privValidator == nil {
+// signAddVotes signs votes for ALL loaded private validators that are in the
+// active validator set and publishes each vote on internalMsgQueue.
+func (cs *State) signAddVotes(msgType cmtproto.SignedMsgType, hash []byte, header types.PartSetHeader) []*types.Vote {
+	if len(cs.privValidators) == 0 {
 		return nil
 	}
 
-	pubKey, err := cs.privValidator.GetPubKey()
-	if err != nil {
-		return err
+	var votes []*types.Vote
+	for i, pv := range cs.privValidators {
+		pubKey := cs.privValidatorPubKeys[i]
+		if pubKey == nil {
+			cs.Logger.Error(fmt.Sprintf("signAddVotes: pubkey nil for validator %d", i))
+			continue
+		}
+
+		// Skip if not in the active validator set.
+		if !cs.Validators.HasAddress(pubKey.Address()) {
+			continue
+		}
+
+		vote, err := cs.signVoteWith(pv, pubKey, msgType, hash, header)
+		if err != nil {
+			cs.Logger.Error("failed signing vote", "height", cs.Height, "round", cs.Round, "vote", vote, "key_index", i, "err", err)
+			continue
+		}
+		cs.sendInternalMessage(msgInfo{&VoteMessage{vote}, ""})
+		cs.Logger.Debug("signed and pushed vote", "height", cs.Height, "round", cs.Round, "vote", vote, "key_index", i)
+		votes = append(votes, vote)
 	}
-	cs.privValidatorPubKey = pubKey
-	return nil
+	return votes
+}
+
+// updatePrivValidatorPubKey refreshes the cached public keys for all
+// private validators. Returns the first error encountered, if any.
+func (cs *State) updatePrivValidatorPubKey() error {
+	if len(cs.privValidators) == 0 {
+		if cs.privValidator == nil {
+			return nil
+		}
+		// Fallback for single-validator backward compat
+		pubKey, err := cs.privValidator.GetPubKey()
+		if err != nil {
+			return err
+		}
+		cs.privValidatorPubKey = pubKey
+		return nil
+	}
+
+	cs.privValidatorPubKeys = make([]crypto.PubKey, len(cs.privValidators))
+	var firstErr error
+	for i, pv := range cs.privValidators {
+		pubKey, err := pv.GetPubKey()
+		if err != nil {
+			cs.Logger.Error("failed to get privValidator pubkey", "key_index", i, "err", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		cs.privValidatorPubKeys[i] = pubKey
+	}
+
+	// Keep backward-compat primary fields in sync
+	if len(cs.privValidators) > 0 {
+		cs.privValidator = cs.privValidators[0]
+		cs.privValidatorPubKey = cs.privValidatorPubKeys[0]
+	}
+
+	return firstErr
 }
 
 // look back to check existence of the node's consensus votes before joining consensus
 func (cs *State) checkDoubleSigningRisk(height int64) error {
-	if cs.privValidator != nil && cs.privValidatorPubKey != nil && cs.config.DoubleSignCheckHeight > 0 && height > 0 {
-		valAddr := cs.privValidatorPubKey.Address()
-		doubleSignCheckHeight := cs.config.DoubleSignCheckHeight
-		if doubleSignCheckHeight > height {
-			doubleSignCheckHeight = height
-		}
+	if cs.config.DoubleSignCheckHeight <= 0 || height <= 0 {
+		return nil
+	}
 
-		for i := int64(1); i < doubleSignCheckHeight; i++ {
-			lastCommit := cs.blockStore.LoadSeenCommit(height - i)
-			if lastCommit != nil {
-				for sigIdx, s := range lastCommit.Signatures {
-					if s.BlockIDFlag == types.BlockIDFlagCommit && bytes.Equal(s.ValidatorAddress, valAddr) {
-						cs.Logger.Info("found signature from the same key", "sig", s, "idx", sigIdx, "height", height-i)
-						return ErrSignatureFoundInPastBlocks
+	// Collect all validator addresses to check
+	var addrs [][]byte
+	for _, pubKey := range cs.privValidatorPubKeys {
+		if pubKey != nil {
+			addrs = append(addrs, pubKey.Address())
+		}
+	}
+	// Fallback for single-validator backward compat
+	if len(addrs) == 0 && cs.privValidatorPubKey != nil {
+		addrs = append(addrs, cs.privValidatorPubKey.Address())
+	}
+	if len(addrs) == 0 {
+		return nil
+	}
+
+	doubleSignCheckHeight := cs.config.DoubleSignCheckHeight
+	if doubleSignCheckHeight > height {
+		doubleSignCheckHeight = height
+	}
+
+	for i := int64(1); i < doubleSignCheckHeight; i++ {
+		lastCommit := cs.blockStore.LoadSeenCommit(height - i)
+		if lastCommit != nil {
+			for sigIdx, s := range lastCommit.Signatures {
+				if s.BlockIDFlag == types.BlockIDFlagCommit {
+					for _, valAddr := range addrs {
+						if bytes.Equal(s.ValidatorAddress, valAddr) {
+							cs.Logger.Info("found signature from the same key", "sig", s, "idx", sigIdx, "height", height-i)
+							return ErrSignatureFoundInPastBlocks
+						}
 					}
 				}
 			}

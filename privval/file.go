@@ -237,6 +237,20 @@ func LoadOrGenFilePV(keyFilePath, stateFilePath string) *FilePV {
 	return pv
 }
 
+// LoadOrGenMultiFilePV loads multiple FilePV instances from parallel slices
+// of key file paths and state file paths.
+func LoadOrGenMultiFilePV(keyPaths, statePaths []string) []*FilePV {
+	if len(keyPaths) != len(statePaths) {
+		panic(fmt.Sprintf("LoadOrGenMultiFilePV: key paths length (%d) != state paths length (%d)",
+			len(keyPaths), len(statePaths)))
+	}
+	pvs := make([]*FilePV, len(keyPaths))
+	for i := range keyPaths {
+		pvs[i] = LoadOrGenFilePV(keyPaths[i], statePaths[i])
+	}
+	return pvs
+}
+
 // GetAddress returns the address of the validator.
 // Implements PrivValidator.
 func (pv *FilePV) GetAddress() types.Address {

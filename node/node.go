@@ -103,14 +103,29 @@ func DefaultNewNode(config *cfg.Config, logger log.Logger) (*Node, error) {
 		return nil, fmt.Errorf("failed to load or gen node key %s: %w", config.NodeKeyFile(), err)
 	}
 
+	// Load all private validator keys (primary + additional)
+	allPVs := privval.LoadOrGenMultiFilePV(
+		config.PrivValidatorKeyFiles(),
+		config.PrivValidatorStateFiles(),
+	)
+	opts := []Option{}
+	if len(allPVs) > 1 {
+		pvIfaces := make([]types.PrivValidator, len(allPVs))
+		for i, pv := range allPVs {
+			pvIfaces[i] = pv
+		}
+		opts = append(opts, MultiPrivValidators(pvIfaces))
+	}
+
 	return NewNode(config,
-		privval.LoadOrGenFilePV(config.PrivValidatorKeyFile(), config.PrivValidatorStateFile()),
+		allPVs[0],
 		nodeKey,
 		proxy.DefaultClientCreator(config.ProxyApp, config.ABCI, config.DBDir()),
 		DefaultGenesisDocProviderFunc(config),
 		DefaultDBProvider,
 		DefaultMetricsProvider(config.Instrumentation),
 		logger,
+		opts...,
 	)
 }
 
@@ -187,6 +202,13 @@ func CustomReactors(reactors map[string]p2p.Reactor) Option {
 func StateProvider(stateProvider statesync.StateProvider) Option {
 	return func(n *Node) {
 		n.stateSyncProvider = stateProvider
+	}
+}
+
+// MultiPrivValidators sets multiple private validators for multi-key signing.
+func MultiPrivValidators(pvs []types.PrivValidator) Option {
+	return func(n *Node) {
+		n.privValidators = pvs
 	}
 }
 
@@ -316,9 +338,10 @@ type Node struct {
 	service.BaseService
 
 	// config
-	config        *cfg.Config
-	genesisDoc    *types.GenesisDoc   // initial validator set
-	privValidator types.PrivValidator // local node's validator key
+	config         *cfg.Config
+	genesisDoc     *types.GenesisDoc    // initial validator set
+	privValidator  types.PrivValidator  // local node's validator key (primary)
+	privValidators []types.PrivValidator // all loaded private validators (multi-key support)
 
 	// network
 	transport   *p2p.MultiplexTransport
@@ -479,12 +502,17 @@ func logNodeStartupInfo(state sm.State, pubKey crypto.PubKey, logger, consensusL
 	}
 }
 
-func onlyValidatorIsUs(state sm.State, localAddr crypto.Address) bool {
+func onlyValidatorIsUs(state sm.State, localAddrs [][]byte) bool {
 	if state.Validators.Size() > 1 {
 		return false
 	}
 	valAddr, _ := state.Validators.GetByIndex(0)
-	return bytes.Equal(localAddr, valAddr)
+	for _, addr := range localAddrs {
+		if bytes.Equal(addr, valAddr) {
+			return true
+		}
+	}
+	return false
 }
 
 func createMempoolAndMempoolReactor(
@@ -601,6 +629,7 @@ func createConsensusReactor(config *cfg.Config,
 	mempool mempl.Mempool,
 	evidencePool *evidence.Pool,
 	privValidator types.PrivValidator,
+	privValidators []types.PrivValidator,
 	csMetrics *cs.Metrics,
 	waitSync bool,
 	eventBus *types.EventBus,
@@ -616,7 +645,9 @@ func createConsensusReactor(config *cfg.Config,
 		cs.StateMetrics(csMetrics),
 	)
 	consensusState.SetLogger(consensusLogger)
-	if privValidator != nil {
+	if len(privValidators) > 0 {
+		consensusState.SetPrivValidators(privValidators)
+	} else if privValidator != nil {
 		consensusState.SetPrivValidator(privValidator)
 	}
 	consensusReactor := cs.NewReactor(consensusState, waitSync, cs.ReactorMetrics(csMetrics))
@@ -917,8 +948,11 @@ func NewNodeWithContext(ctx context.Context,
 	}
 	localAddr := pubKey.Address()
 
+	// Build list of all local addresses for multi-key support
+	localAddrs := [][]byte{localAddr}
+
 	// Determine whether we should attempt state sync.
-	stateSync := config.StateSync.Enable && !onlyValidatorIsUs(state, localAddr)
+	stateSync := config.StateSync.Enable && !onlyValidatorIsUs(state, localAddrs)
 	if stateSync && state.LastBlockHeight > 0 {
 		logger.Info("Found local state with non-zero height, skipping state sync")
 		stateSync = false
@@ -943,7 +977,7 @@ func NewNodeWithContext(ctx context.Context,
 
 	// Determine whether we should do block sync. This must happen after the handshake, since the
 	// app may modify the validator set, specifying ourself as the only validator.
-	blockSync := config.BlockSyncMode && !onlyValidatorIsUs(state, localAddr)
+	blockSync := config.BlockSyncMode && !onlyValidatorIsUs(state, localAddrs)
 
 	logNodeStartupInfo(state, pubKey, logger, consensusLogger)
 
@@ -987,7 +1021,7 @@ func NewNodeWithContext(ctx context.Context,
 
 	consensusReactor, consensusState := createConsensusReactor(
 		config, state, blockExec, blockStore, mempool, evidencePool,
-		privValidator, csMetrics, stateSync || blockSync, eventBus, consensusLogger,
+		privValidator, nil, csMetrics, stateSync || blockSync, eventBus, consensusLogger,
 	)
 	err = stateStore.SetOfflineStateSyncHeight(0)
 	if err != nil {
@@ -1094,6 +1128,14 @@ func NewNodeWithContext(ctx context.Context,
 		option(node)
 	}
 
+	// After options are applied, set multi-key validators on consensus state
+	if node.privValidators != nil && len(node.privValidators) > 0 {
+		consensusState.SetPrivValidators(node.privValidators)
+	} else {
+		// Default: wrap single privValidator
+		node.privValidators = []types.PrivValidator{node.privValidator}
+	}
+
 	return node, nil
 }
 
@@ -1196,9 +1238,11 @@ func (n *Node) OnStop() {
 		}
 	}
 
-	if pvsc, ok := n.privValidator.(service.Service); ok {
-		if err := pvsc.Stop(); err != nil {
-			n.Logger.Error("Error closing private validator", "err", err)
+	for _, pv := range n.privValidators {
+		if pvsc, ok := pv.(service.Service); ok {
+			if err := pvsc.Stop(); err != nil {
+				n.Logger.Error("Error closing private validator", "err", err)
+			}
 		}
 	}
 

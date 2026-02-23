@@ -258,6 +258,13 @@ type BaseConfig struct { //nolint: maligned
 	// connections from an external PrivValidator process
 	PrivValidatorListenAddr string `mapstructure:"priv_validator_laddr"`
 
+	// Additional private validator key files for multi-validator mode.
+	// When set, the node acts as multiple validators simultaneously.
+	PrivValidatorAdditionalKeys []string `mapstructure:"priv_validator_additional_key_files"`
+
+	// Additional private validator state files (must match additional key files 1:1).
+	PrivValidatorAdditionalStates []string `mapstructure:"priv_validator_additional_state_files"`
+
 	// A JSON file containing the private key to use for p2p authenticated encryption
 	NodeKey string `mapstructure:"node_key_file"`
 
@@ -317,6 +324,24 @@ func (cfg BaseConfig) PrivValidatorStateFile() string {
 	return rootify(cfg.PrivValidatorState, cfg.RootDir)
 }
 
+// PrivValidatorKeyFiles returns all priv validator key file paths.
+func (cfg BaseConfig) PrivValidatorKeyFiles() []string {
+	paths := []string{cfg.PrivValidatorKeyFile()}
+	for _, p := range cfg.PrivValidatorAdditionalKeys {
+		paths = append(paths, rootify(p, cfg.RootDir))
+	}
+	return paths
+}
+
+// PrivValidatorStateFiles returns all priv validator state file paths.
+func (cfg BaseConfig) PrivValidatorStateFiles() []string {
+	paths := []string{cfg.PrivValidatorStateFile()}
+	for _, p := range cfg.PrivValidatorAdditionalStates {
+		paths = append(paths, rootify(p, cfg.RootDir))
+	}
+	return paths
+}
+
 // NodeKeyFile returns the full path to the node_key.json file
 func (cfg BaseConfig) NodeKeyFile() string {
 	return rootify(cfg.NodeKey, cfg.RootDir)
@@ -335,6 +360,14 @@ func (cfg BaseConfig) ValidateBasic() error {
 	default:
 		return errors.New("unknown log_format (must be 'plain' or 'json')")
 	}
+
+	if len(cfg.PrivValidatorAdditionalKeys) != len(cfg.PrivValidatorAdditionalStates) {
+		return fmt.Errorf(
+			"priv_validator_additional_key_files and priv_validator_additional_state_files must have the same length (%d != %d)",
+			len(cfg.PrivValidatorAdditionalKeys), len(cfg.PrivValidatorAdditionalStates),
+		)
+	}
+
 	return nil
 }
 
