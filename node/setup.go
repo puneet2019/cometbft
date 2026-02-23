@@ -216,12 +216,25 @@ func logNodeStartupInfo(state sm.State, pubKey crypto.PubKey, logger, consensusL
 	}
 }
 
-func onlyValidatorIsUs(state sm.State, localAddr crypto.Address) bool {
-	if state.Validators.Size() > 1 {
+func onlyValidatorIsUs(state sm.State, localAddrs [][]byte) bool {
+	if state.Validators.Size() > len(localAddrs) {
 		return false
 	}
-	valAddr, _ := state.Validators.GetByIndex(0)
-	return bytes.Equal(localAddr, valAddr)
+	// Every validator in the set must be one of ours
+	for i := int32(0); i < int32(state.Validators.Size()); i++ {
+		valAddr, _ := state.Validators.GetByIndex(i)
+		found := false
+		for _, addr := range localAddrs {
+			if bytes.Equal(addr, valAddr) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 // createMempoolAndMempoolReactor creates a mempool and a mempool reactor based on the config.
@@ -310,7 +323,7 @@ func createConsensusReactor(config *cfg.Config,
 	blockStore sm.BlockStore,
 	mempool mempl.Mempool,
 	evidencePool *evidence.Pool,
-	privValidator types.PrivValidator,
+	privValidators []types.PrivValidator,
 	csMetrics *cs.Metrics,
 	waitSync bool,
 	eventBus *types.EventBus,
@@ -328,8 +341,8 @@ func createConsensusReactor(config *cfg.Config,
 		cs.OfflineStateSyncHeight(offlineStateSyncHeight),
 	)
 	consensusState.SetLogger(consensusLogger)
-	if privValidator != nil {
-		consensusState.SetPrivValidator(privValidator)
+	if len(privValidators) > 0 {
+		consensusState.SetPrivValidators(privValidators)
 	}
 	consensusReactor := cs.NewReactor(consensusState, waitSync, cs.ReactorMetrics(csMetrics))
 	consensusReactor.SetLogger(consensusLogger)
