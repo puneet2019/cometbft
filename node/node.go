@@ -22,6 +22,7 @@ import (
 	"github.com/cometbft/cometbft/libs/log"
 	cmtpubsub "github.com/cometbft/cometbft/libs/pubsub"
 	"github.com/cometbft/cometbft/libs/service"
+	"github.com/cometbft/cometbft/privval"
 	"github.com/cometbft/cometbft/lp2p"
 	mempl "github.com/cometbft/cometbft/mempool"
 	"github.com/cometbft/cometbft/p2p"
@@ -49,9 +50,10 @@ type Node struct {
 	service.BaseService
 
 	// config
-	config        *cfg.Config
-	genesisDoc    *types.GenesisDoc   // initial validator set
-	privValidator types.PrivValidator // local node's validator key
+	config         *cfg.Config
+	genesisDoc     *types.GenesisDoc    // initial validator set
+	privValidator  types.PrivValidator  // primary validator key (backward compat / RPC)
+	privValidators []types.PrivValidator // all validator keys (multi-key mode)
 
 	// network
 	transport   p2p.Transport
@@ -91,6 +93,14 @@ type waitSyncReactor interface {
 
 // Option sets a parameter for the node.
 type Option func(*Node)
+
+// MultiPrivValidators allows the node to sign as multiple validators.
+// Each PrivValidator represents a distinct validator identity (address, pubkey, voting power).
+func MultiPrivValidators(pvs []types.PrivValidator) Option {
+	return func(n *Node) {
+		n.privValidators = pvs
+	}
+}
 
 // CustomReactors allows you to add custom reactors (name -> p2p.Reactor) to
 // the node's Switch.
@@ -364,8 +374,25 @@ func NewNodeWithContext(
 	}
 	localAddr := pubKey.Address()
 
+	// Build the list of all local validator addresses (multi-key support).
+	// Additional validators are loaded from config; the primary is always included.
+	privValidators := []types.PrivValidator{privValidator}
+	localAddrs := [][]byte{localAddr}
+	allKeyFiles := config.PrivValidatorKeyFiles()
+	allStateFiles := config.PrivValidatorStateFiles()
+	// Skip index 0 since that's the primary already loaded above
+	for i := 1; i < len(allKeyFiles); i++ {
+		pv := privval.LoadOrGenFilePV(allKeyFiles[i], allStateFiles[i])
+		privValidators = append(privValidators, pv)
+		pk, err := pv.GetPubKey()
+		if err != nil {
+			return nil, fmt.Errorf("can't get pubkey for additional validator %d: %w", i, err)
+		}
+		localAddrs = append(localAddrs, pk.Address())
+	}
+
 	// Determine whether we should attempt state sync.
-	stateSync := config.StateSync.Enable && !onlyValidatorIsUs(state, localAddr)
+	stateSync := config.StateSync.Enable && !onlyValidatorIsUs(state, localAddrs)
 	if stateSync && state.LastBlockHeight > 0 {
 		logger.Info("Found local state with non-zero height, skipping state sync")
 		stateSync = false
@@ -392,11 +419,18 @@ func NewNodeWithContext(
 
 	// Determine whether we should do block sync. This must happen after the handshake, since the
 	// app may modify the validator set, specifying ourself as the only validator.
-	blockSync := !onlyValidatorIsUs(state, localAddr)
+	blockSync := !onlyValidatorIsUs(state, localAddrs)
 	waitSync := stateSync || blockSync
 
 	if config.BlockSync.FollowerMode {
-		if state.Validators.HasAddress(localAddr) {
+		isValidator := false
+		for _, addr := range localAddrs {
+			if state.Validators.HasAddress(addr) {
+				isValidator = true
+				break
+			}
+		}
+		if isValidator {
 			logger.Error("Follower mode is enabled, but the node is a validator. Ignoring follower mode.")
 			config.BlockSync.FollowerMode = false
 		} else {
@@ -455,7 +489,7 @@ func NewNodeWithContext(
 	consensusWaitSync := waitSync || config.BlockSync.FollowerMode
 	consensusReactor, consensusState := createConsensusReactor(
 		config, state, blockExec, blockStore, mempool, evidencePool,
-		privValidator, csMetrics, consensusWaitSync, eventBus, consensusLogger, offlineStateSyncHeight,
+		privValidators, csMetrics, consensusWaitSync, eventBus, consensusLogger, offlineStateSyncHeight,
 	)
 
 	err = stateStore.SetOfflineStateSyncHeight(0)
@@ -573,9 +607,10 @@ func NewNodeWithContext(
 	}
 
 	node := &Node{
-		config:        config,
-		genesisDoc:    genDoc,
-		privValidator: privValidator,
+		config:         config,
+		genesisDoc:     genDoc,
+		privValidator:  privValidator,
+		privValidators: privValidators,
 
 		transport: transport,
 		sw:        sw,
@@ -717,9 +752,11 @@ func (n *Node) OnStop() {
 		}
 	}
 
-	if pvsc, ok := n.privValidator.(service.Service); ok {
-		if err := pvsc.Stop(); err != nil {
-			n.Logger.Error("Error closing private validator", "err", err)
+	for _, pv := range n.privValidators {
+		if pvsc, ok := pv.(service.Service); ok {
+			if err := pvsc.Stop(); err != nil {
+				n.Logger.Error("Error closing private validator", "err", err)
+			}
 		}
 	}
 

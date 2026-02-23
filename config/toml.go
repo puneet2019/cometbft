@@ -126,6 +126,14 @@ priv_validator_key_file = "{{ js .BaseConfig.PrivValidatorKey }}"
 # Path to the JSON file containing the last sign state of a validator
 priv_validator_state_file = "{{ js .BaseConfig.PrivValidatorState }}"
 
+# Additional private validator key files for multi-validator mode.
+# Each entry is a path to a separate priv_validator_key.json file.
+# The corresponding state files must be listed in priv_validator_additional_state_files.
+# priv_validator_additional_key_files = []
+
+# Additional private validator state files (must match additional key files 1:1).
+# priv_validator_additional_state_files = []
+
 # TCP or UNIX socket address for CometBFT to listen on for
 # connections from an external PrivValidator process
 priv_validator_laddr = "{{ .BaseConfig.PrivValidatorListenAddr }}"
